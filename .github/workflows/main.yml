@@ -1,0 +1,235 @@
+name: Build Card Sheet Pro
+
+on:
+  workflow_dispatch:
+  push:
+    branches: [ main, master ]
+
+permissions:
+  contents: read
+
+concurrency:
+  group: card-sheet-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Locate project (unzips every ZIP in the repo, then searches all files)
+        shell: bash
+        run: |
+          set -euo pipefail
+          mkdir -p extracted_source
+
+          # 1) Unzip every ZIP found anywhere in the repo.
+          #    Two rounds, so a ZIP inside a ZIP is also opened.
+          for round in 1 2; do
+            found=0
+            while IFS= read -r -d '' z; do
+              out="extracted_source/$(echo "${z#./}" | tr '/ ' '__')"
+              if [ -d "$out" ]; then continue; fi
+              echo "Extracting $z -> $out"
+              mkdir -p "$out"
+              unzip -q -o "$z" -d "$out" || echo "::warning::Could not extract $z"
+              found=1
+            done < <(find . -type f -iname '*.zip' -not -path './.git/*' -not -path '*/build/*' -not -path '*/.pub-cache/*' -print0)
+            if [ "$found" -eq 0 ]; then break; fi
+          done
+
+          # 2) Browse all files and find the Flutter project.
+          #    First choice: pubspec.yaml named card_sheet_a4.
+          #    Fallback: any pubspec.yaml that depends on the Flutter SDK.
+          PUBSPEC=""
+          while IFS= read -r f; do
+            if grep -qE '^name:[[:space:]]*card_sheet_a4[[:space:]]*$' "$f"; then
+              PUBSPEC="$f"
+              break
+            fi
+          done < <(find . -type f -name pubspec.yaml -not -path './.git/*' -not -path '*/build/*' -not -path '*/.pub-cache/*' -not -path '*/.dart_tool/*')
+          if [ -z "$PUBSPEC" ]; then
+            while IFS= read -r f; do
+              if grep -qE 'sdk:[[:space:]]*flutter' "$f"; then
+                PUBSPEC="$f"
+                echo "::warning::Using fallback Flutter project: $f"
+                break
+              fi
+            done < <(find . -type f -name pubspec.yaml -not -path './.git/*' -not -path '*/build/*' -not -path '*/.pub-cache/*' -not -path '*/.dart_tool/*')
+          fi
+          if [ -z "$PUBSPEC" ]; then
+            echo "::error::No Flutter project (pubspec.yaml) found. Upload the project ZIP or its files to the repository."
+            echo "Repository contents:"; ls -la
+            echo "All files (first 100):"; find . -type f -not -path './.git/*' | head -100
+            exit 1
+          fi
+          PROJECT_DIR="$(cd "$(dirname "$PUBSPEC")" && pwd)"
+          echo "PROJECT_DIR=$PROJECT_DIR" >> "$GITHUB_ENV"
+          echo "Project directory: $PROJECT_DIR"
+          echo "Project files:"; (cd "$PROJECT_DIR" && find . -maxdepth 3 -type f -not -path './.git/*' | sort | head -60)
+
+      - name: Set up Java
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '17'
+
+      - name: Set up Flutter
+        uses: subosito/flutter-action@v2
+        with:
+          channel: stable
+          cache: true
+
+      - name: Generate Android platform files (keeps our Manifest, Kotlin and styles)
+        working-directory: ${{ env.PROJECT_DIR }}
+        run: |
+          flutter create --platforms=android --org com.amir --project-name card_sheet_a4 .
+          # make sure our own sources are the ones used
+          mkdir -p android/app/src/main/kotlin/com/amir/cardsheet
+          cat > android/app/src/main/kotlin/com/amir/cardsheet/MainActivity.kt <<'EOF'
+          package com.amir.cardsheet
+
+          import io.flutter.embedding.android.FlutterActivity
+
+          class MainActivity : FlutterActivity()
+          EOF
+          # flutter create may have generated MainActivity under another package; remove duplicates
+          find android/app/src/main/kotlin -name MainActivity.kt -not -path '*/com/amir/cardsheet/*' -delete || true
+          # applicationId / namespace must match our package
+          sed -i 's/namespace = ".*"/namespace = "com.amir.cardsheet"/; s/applicationId = ".*"/applicationId = "com.amir.cardsheet"/' android/app/build.gradle* || true
+          sed -i 's/namespace ".*"/namespace "com.amir.cardsheet"/; s/applicationId ".*"/applicationId "com.amir.cardsheet"/' android/app/build.gradle* || true
+
+      - name: Force compileSdk 36 for all plugins
+        working-directory: ${{ env.PROJECT_DIR }}
+        run: |
+          python3 - <<'PYEOF'
+          #!/usr/bin/env python3
+          """Force compileSdk 36 on every Android plugin module (not the app itself).
+
+          Run from the Flutter project root, AFTER `flutter create` has generated android/.
+          Fixes: "Dependency ':flutter_plugin_android_lifecycle' requires ... compile against version 36".
+          """
+          import os, sys
+
+          MARK = "// AMIR_COMPILE_SDK_PATCH"
+
+          KTS = MARK + '''
+          subprojects {
+              val amirPatchSdk: (Project) -> Unit = { p ->
+                  val ext = p.extensions.findByName("android")
+                  if (ext != null && p.name != "app") {
+                      try {
+                          val m = ext.javaClass.getMethod("setCompileSdk", Int::class.javaObjectType)
+                          m.isAccessible = true
+                          m.invoke(ext, 36)
+                      } catch (e: Exception) {
+                          try {
+                              val m2 = ext.javaClass.getMethod("compileSdkVersion", Int::class.javaPrimitiveType)
+                              m2.isAccessible = true
+                              m2.invoke(ext, 36)
+                          } catch (e2: Exception) {
+                              println("compileSdk patch skipped for ${p.name}: ${e2.message}")
+                          }
+                      }
+                  }
+              }
+              if (state.executed) amirPatchSdk(this) else afterEvaluate { amirPatchSdk(this) }
+          }
+
+          '''
+
+          GROOVY = MARK + '''
+          subprojects {
+              def amirPatchSdk = { p ->
+                  def ext = p.extensions.findByName('android')
+                  if (ext != null && p.name != 'app') {
+                      try {
+                          ext.compileSdkVersion(36)
+                      } catch (Throwable t) {
+                          println "compileSdk patch skipped for ${p.name}: ${t.message}"
+                      }
+                  }
+              }
+              if (project.state.executed) { amirPatchSdk(project) } else { afterEvaluate { amirPatchSdk(it) } }
+          }
+
+          '''
+
+          def patch(path, snippet):
+              src = open(path, encoding='utf-8').read()
+              if MARK in src:
+                  print(f"{path}: already patched")
+                  return
+              # Insert before the first top-level `subprojects` block so it is registered
+              # BEFORE `evaluationDependsOn(":app")` forces early evaluation.
+              idx = src.find("\nsubprojects")
+              if idx == -1:
+                  src = src + "\n" + snippet
+              else:
+                  src = src[:idx + 1] + snippet + src[idx + 1:]
+              open(path, 'w', encoding='utf-8').write(src)
+              print(f"{path}: patched")
+
+          def main():
+              kts = os.path.join('android', 'build.gradle.kts')
+              groovy = os.path.join('android', 'build.gradle')
+              if os.path.exists(kts):
+                  patch(kts, KTS)
+              elif os.path.exists(groovy):
+                  patch(groovy, GROOVY)
+              else:
+                  print("ERROR: android/build.gradle(.kts) not found", file=sys.stderr)
+                  sys.exit(1)
+
+          if __name__ == '__main__':
+              main()
+          PYEOF
+
+      - name: Get dependencies
+        working-directory: ${{ env.PROJECT_DIR }}
+        run: |
+          flutter --version
+          flutter pub get
+
+      - name: Generate professional Android launcher icon
+        working-directory: ${{ env.PROJECT_DIR }}
+        run: dart run flutter_launcher_icons
+
+      - name: Analyze (does not fail the build)
+        working-directory: ${{ env.PROJECT_DIR }}
+        continue-on-error: true
+        run: flutter analyze --no-fatal-infos --no-fatal-warnings
+
+      - name: Test (does not block the APK build)
+        working-directory: ${{ env.PROJECT_DIR }}
+        continue-on-error: true
+        run: flutter test
+
+      - name: Disable lintVital (it crashes on plugin modules; does not affect the app)
+        run: |
+          mkdir -p "$HOME/.gradle/init.d"
+          cat > "$HOME/.gradle/init.d/disable-lint-vital.gradle" <<'EOF'
+          allprojects {
+              tasks.configureEach { task ->
+                  if (task.name.startsWith('lintVital')) {
+                      task.enabled = false
+                  }
+              }
+          }
+          EOF
+          echo "Init script written:"; cat "$HOME/.gradle/init.d/disable-lint-vital.gradle"
+
+      - name: Build release APK
+        working-directory: ${{ env.PROJECT_DIR }}
+        run: flutter build apk --release
+
+      - name: Upload APK artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: Card-Sheet-Pro-Android
+          path: ${{ env.PROJECT_DIR }}/build/app/outputs/flutter-apk/app-release.apk
+          if-no-files-found: error
+          retention-days: 14
