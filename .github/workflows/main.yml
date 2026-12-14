@@ -71,8 +71,84 @@ jobs:
           echo "Project directory: $PROJECT_DIR"
           echo "Project files:"; (cd "$PROJECT_DIR" && find . -maxdepth 3 -type f -not -path './.git/*' | sort | head -60)
 
+      - name: Auto-fix known source problems (broken line breaks in Dart code)
+        working-directory: ${{ env.PROJECT_DIR }}
+        run: |
+          python3 - <<'PYEOF'
+          import os, sys, re
+
+          def fix_source(src):
+              """Turn a literal backslash-n that sits OUTSIDE any Dart string into a real newline."""
+              out = []
+              i, n = 0, len(src)
+              # stack items: ('code', brace_depth) or ('str', quote, triple, raw)
+              stack = [['code', 0]]
+              changes = 0
+              while i < n:
+                  top = stack[-1]
+                  c = src[i]
+                  if top[0] == 'code':
+                      if c in '\'"':
+                          raw = i > 0 and src[i-1] == 'r' and (i < 2 or not (src[i-2].isalnum() or src[i-2] == '_'))
+                          q = c
+                          if src.startswith(q*3, i):
+                              stack.append(['str', q, True, raw]); out.append(q*3); i += 3
+                          else:
+                              stack.append(['str', q, False, raw]); out.append(q); i += 1
+                          continue
+                      if c == '/' and src.startswith('//', i):
+                          j = src.find('\n', i)
+                          j = n if j == -1 else j
+                          out.append(src[i:j]); i = j; continue
+                      if c == '/' and src.startswith('/*', i):
+                          j = src.find('*/', i + 2)
+                          j = n if j == -1 else j + 2
+                          out.append(src[i:j]); i = j; continue
+                      if c == '\\' and src.startswith('\\n', i):
+                          out.append('\n'); i += 2; changes += 1; continue
+                      if c == '{':
+                          top[1] += 1
+                      elif c == '}':
+                          if top[1] == 0 and len(stack) > 1:
+                              stack.pop()          # end of ${ ... } interpolation
+                          else:
+                              top[1] -= 1
+                      out.append(c); i += 1
+                  else:
+                      _, q, triple, raw = top
+                      if c == '\\' and not raw:
+                          out.append(src[i:i+2]); i += 2; continue
+                      if triple and src.startswith(q*3, i):
+                          stack.pop(); out.append(q*3); i += 3; continue
+                      if (not triple) and c == q:
+                          stack.pop(); out.append(c); i += 1; continue
+                      if (not triple) and c == '\n':
+                          stack.pop(); out.append(c); i += 1; continue   # unterminated: recover
+                      if c == '$' and not raw and src.startswith('${', i):
+                          stack.append(['code', 0]); out.append('${'); i += 2; continue
+                      out.append(c); i += 1
+              return ''.join(out), changes
+
+          def main():
+              total = 0
+              for root, dirs, files in os.walk('lib'):
+                  for f in files:
+                      if f.endswith('.dart'):
+                          p = os.path.join(root, f)
+                          s = open(p, encoding='utf-8').read()
+                          new, ch = fix_source(s)
+                          if ch:
+                              open(p, 'w', encoding='utf-8').write(new)
+                              print(f'autofix: {p}: replaced {ch} literal \\n outside strings')
+                              total += ch
+              print(f'autofix: done ({total} fixes)')
+
+          if __name__ == '__main__':
+              main()
+          PYEOF
+
       - name: Set up Java
-        uses: actions/setup-java@v4
+        uses: actions/setup-java@v5
         with:
           distribution: temurin
           java-version: '17'
@@ -201,7 +277,13 @@ jobs:
       - name: Analyze (does not fail the build)
         working-directory: ${{ env.PROJECT_DIR }}
         continue-on-error: true
-        run: flutter analyze --no-fatal-infos --no-fatal-warnings
+        shell: bash
+        run: |
+          flutter analyze --no-fatal-infos --no-fatal-warnings 2>&1 | tee "$RUNNER_TEMP/analyze.log" || true
+          # show real compile errors as annotations on the Summary page
+          grep -E '^[[:space:]]*error [•-]' "$RUNNER_TEMP/analyze.log" | head -15 | while IFS= read -r line; do
+            echo "::error title=Dart analyze error::$line"
+          done
 
       - name: Test (does not block the APK build)
         working-directory: ${{ env.PROJECT_DIR }}
@@ -224,7 +306,25 @@ jobs:
 
       - name: Build release APK
         working-directory: ${{ env.PROJECT_DIR }}
-        run: flutter build apk --release
+        shell: bash
+        run: flutter build apk --release 2>&1 | tee "$RUNNER_TEMP/build.log"
+
+      - name: Show why the build failed
+        if: failure()
+        shell: bash
+        run: |
+          LOG="$RUNNER_TEMP/build.log"
+          [ -f "$LOG" ] || LOG="$RUNNER_TEMP/analyze.log"
+          [ -f "$LOG" ] || { echo "::error::No build log was produced - check the earlier failed step."; exit 0; }
+          {
+            echo '### Build failure - key lines'
+            echo '```'
+            grep -nE 'Error|error:|FAILURE|What went wrong|Execution failed|not found|Could not|requires|Unresolved|Exception' "$LOG" | head -40
+            echo '```'
+          } >> "$GITHUB_STEP_SUMMARY"
+          grep -E 'Error|error:|What went wrong|Execution failed|Could not|requires' "$LOG" | head -8 | while IFS= read -r line; do
+            echo "::error title=Build error::$line"
+          done
 
       - name: Upload APK artifact
         uses: actions/upload-artifact@v4
